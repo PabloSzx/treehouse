@@ -142,3 +142,36 @@ func TestDestroyWorktree_ConditionalLeaseRechecksBeforeReservation(t *testing.T)
 		t.Fatalf("new lease changed: %#v (%v)", state, err)
 	}
 }
+
+func TestDestroyWorktree_IncludeUnlandedExecutionSkipsOriginFetch(t *testing.T) {
+	repo, poolDir := setupRepo(t)
+	lease, err := AcquireLeaseInfo(repo, poolDir, 1, nil, "expired-task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetchMarker := filepath.Join(t.TempDir(), "fetch-ran")
+	if runtime.GOOS != "windows" {
+		runGit(t, repo, "remote", "set-url", "origin", "ssh://example.invalid/repo.git")
+		runGit(t, repo, "config", "core.sshCommand", "touch "+quoteForShell(fetchMarker)+" && exit 1")
+	}
+
+	result, err := DestroyWorktree(poolDir, lease.Path, DestroyOptions{
+		IncludeLeased:   true,
+		IncludeUnlanded: true,
+		ExpectedLeaseID: &lease.LeaseID,
+	})
+	if err != nil {
+		t.Fatalf("DestroyWorktree failed: %v", err)
+	}
+	if len(result.Destroyed) != 1 || len(result.Skipped) != 0 {
+		t.Fatalf("expected 1 destroyed worktree, got %#v", result)
+	}
+	if _, err := os.Stat(lease.Path); !os.IsNotExist(err) {
+		t.Fatalf("expected worktree directory removed: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if _, err := os.Stat(fetchMarker); !os.IsNotExist(err) {
+			t.Fatalf("execution with --include-unlanded must not fetch origin")
+		}
+	}
+}

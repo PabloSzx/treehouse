@@ -291,8 +291,13 @@ func printDestroyResult(w io.Writer, result pool.DestroyResult, opts pool.Destro
 		return
 	}
 
-	fmt.Fprintf(w, "🌳 Destroyed %d %s in %s and freed %s.\n",
-		len(result.Destroyed), plural("worktree", len(result.Destroyed)), scope, formatBytes(result.FreedBytes))
+	if result.FreedBytes > 0 {
+		fmt.Fprintf(w, "🌳 Destroyed %d %s in %s and freed %s.\n",
+			len(result.Destroyed), plural("worktree", len(result.Destroyed)), scope, formatBytes(result.FreedBytes))
+	} else {
+		fmt.Fprintf(w, "🌳 Destroyed %d %s in %s.\n",
+			len(result.Destroyed), plural("worktree", len(result.Destroyed)), scope)
+	}
 	printDestroyTargets(w, result.Destroyed)
 	printDestroySkipped(w, result.Skipped)
 }
@@ -301,9 +306,13 @@ func printDestroyTargets(w io.Writer, targets []pool.DestroyTarget) {
 	tagWidth, sizeWidth := 0, 0
 	tags := make([]string, len(targets))
 	sizes := make([]string, len(targets))
+	showSize := false
 	for i, t := range targets {
 		tags[i] = destroyTag(t)
-		sizes[i] = formatBytes(t.Bytes)
+		if t.Bytes > 0 {
+			showSize = true
+			sizes[i] = formatBytes(t.Bytes)
+		}
 		if len(tags[i]) > tagWidth {
 			tagWidth = len(tags[i])
 		}
@@ -313,7 +322,11 @@ func printDestroyTargets(w io.Writer, targets []pool.DestroyTarget) {
 	}
 
 	for i, t := range targets {
-		fmt.Fprintf(w, "  %-4s  %-*s  %*s  %s", t.Name, tagWidth, tags[i], sizeWidth, sizes[i], ui.PrettyPath(t.Path))
+		if showSize {
+			fmt.Fprintf(w, "  %-4s  %-*s  %*s  %s", t.Name, tagWidth, tags[i], sizeWidth, sizes[i], ui.PrettyPath(t.Path))
+		} else {
+			fmt.Fprintf(w, "  %-4s  %-*s  %s", t.Name, tagWidth, tags[i], ui.PrettyPath(t.Path))
+		}
 		if t.Detail != "" {
 			fmt.Fprintf(w, "  (%s)", t.Detail)
 		}
