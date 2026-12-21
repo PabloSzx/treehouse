@@ -230,16 +230,25 @@ func DestroyPool(poolDir string, opts DestroyOptions) (DestroyResult, error) {
 }
 
 func planAndDestroy(poolDir string, targets []WorktreeEntry, allowLeased bool, opts DestroyOptions) (DestroyResult, error) {
-	resolveContext := worktreePruneContextResolver()
+	skipUnlandedCheck := !opts.DryRun && opts.IncludeUnlanded
+	var resolveContext pruneContextResolver
+	if !skipUnlandedCheck {
+		resolveContext = worktreePruneContextResolver()
+	}
 
 	var result DestroyResult
 	var removable []DestroyTarget
 	for _, wt := range targets {
 		// A resolution failure leaves the default ref empty, which
 		// classifyForDestroy reports as unverified rather than disposable.
-		context := resolveDestroyContext(resolveContext, wt)
-		target := classifyForDestroy(wt, context.RepoRoot, context.DefaultRef, poolDir)
-		measureDestroySize(poolDir, &target)
+		var context pruneContext
+		if resolveContext != nil {
+			context = resolveDestroyContext(resolveContext, wt)
+		}
+		target := classifyForDestroyWithOptions(wt, context.RepoRoot, context.DefaultRef, poolDir, skipUnlandedCheck)
+		if opts.DryRun || !skipUnlandedCheck {
+			measureDestroySize(poolDir, &target)
+		}
 		ok, skip := opts.allows(target, allowLeased)
 		if ok {
 			removable = append(removable, target)
@@ -350,6 +359,10 @@ func (opts DestroyOptions) missingFlags(target DestroyTarget, allowLeased bool) 
 // vcs.IsHeadMergedIntoRef against the ref from resolvePruneDefaultRef, then
 // headLandedOnItsBase against the base the slot was cut from).
 func classifyForDestroy(wt WorktreeEntry, repoRoot, defaultRef, poolDir string) DestroyTarget {
+	return classifyForDestroyWithOptions(wt, repoRoot, defaultRef, poolDir, false)
+}
+
+func classifyForDestroyWithOptions(wt WorktreeEntry, repoRoot, defaultRef, poolDir string, skipUnlandedCheck bool) DestroyTarget {
 	flavor, markerErr := vcs.WorktreeBackendNameChecked(wt.Path)
 	target := DestroyTarget{Name: wt.Name, Path: wt.Path, Flavor: flavor, leaseID: wt.LeaseID, leasedAt: wt.LeasedAt,
 		expiryVerified: markerErr == nil && flavor != "" && !IsQuarantinedLeaseHolder(wt.LeaseHolder) && wt.RecoveryError == "" && wt.RecoveryReason == ""}
@@ -397,6 +410,15 @@ func classifyForDestroy(wt WorktreeEntry, repoRoot, defaultRef, poolDir string) 
 	// enclosing repository would label the damaged slot disposable.
 	if target.Flavor == "" {
 		target.addClass(DestroyUnverified, "no .git or .jj marker: contents cannot be verified")
+		return finalizeDestroyTarget(target)
+	}
+
+	// When execution already opts into discarding unlanded work, skip the
+	// remote fetch, working-tree dirty walk, and merge check: their only
+	// classifications (dirty/unmerged/unverified) are already authorized and
+	// would otherwise stall large checkouts or offline repos before removal.
+	if skipUnlandedCheck {
+		target.addClass(DestroyUnverified, "unlanded checks skipped (--include-unlanded)")
 		return finalizeDestroyTarget(target)
 	}
 
@@ -477,6 +499,7 @@ func executeDestroy(poolDir string, removable []DestroyTarget, resolveContext pr
 		plannedByPath[t.Path] = t
 	}
 
+	skipUnlandedCheck := !opts.DryRun && opts.IncludeUnlanded
 	var reserved []destroyReservation
 	var skips []DestroySkip
 	if err := WithStateLock(poolDir, func() error {
@@ -492,8 +515,11 @@ func executeDestroy(poolDir string, removable []DestroyTarget, resolveContext pr
 			if _, ok := plannedByPath[state.Worktrees[i].Path]; !ok {
 				continue
 			}
-			context := resolveDestroyContext(resolveContext, state.Worktrees[i])
-			current := classifyForDestroy(state.Worktrees[i], context.RepoRoot, context.DefaultRef, poolDir)
+			var context pruneContext
+			if !skipUnlandedCheck && resolveContext != nil {
+				context = resolveDestroyContext(resolveContext, state.Worktrees[i])
+			}
+			current := classifyForDestroyWithOptions(state.Worktrees[i], context.RepoRoot, context.DefaultRef, poolDir, skipUnlandedCheck)
 			if planned, ok := plannedByPath[current.Path]; ok && current.Bytes == 0 {
 				current.Bytes = planned.Bytes
 			}
@@ -553,9 +579,14 @@ func executeDestroy(poolDir string, removable []DestroyTarget, resolveContext pr
 			path := state.Worktrees[idx].Path
 			currentEntry := state.Worktrees[idx]
 			restoreOriginalOwnerReservation(&currentEntry, reservation)
-			context := resolveDestroyContext(resolveContext, currentEntry)
-			current := classifyForDestroy(currentEntry, context.RepoRoot, context.DefaultRef, poolDir)
-			measureDestroySize(poolDir, &current)
+			var context pruneContext
+			if !skipUnlandedCheck && resolveContext != nil {
+				context = resolveDestroyContext(resolveContext, currentEntry)
+			}
+			current := classifyForDestroyWithOptions(currentEntry, context.RepoRoot, context.DefaultRef, poolDir, skipUnlandedCheck)
+			if !skipUnlandedCheck {
+				measureDestroySize(poolDir, &current)
+			}
 			if planned, ok := plannedByPath[path]; ok && current.Bytes == 0 {
 				current.Bytes = planned.Bytes
 			}
