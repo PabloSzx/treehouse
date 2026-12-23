@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kunchenguid/treehouse/v3/internal/process"
 )
@@ -174,4 +175,128 @@ func TestDestroyWorktree_IncludeUnlandedExecutionSkipsOriginFetch(t *testing.T) 
 			t.Fatalf("execution with --include-unlanded must not fetch origin")
 		}
 	}
+}
+
+func TestDestroyWorktree_RetriesTransientProcessSurvivorAndMarksRemovalAttempted(t *testing.T) {
+	t.Run("transient survivor clears on retry", func(t *testing.T) {
+		repo, poolDir := setupRepo(t)
+		lease, err := AcquireLeaseInfo(repo, poolDir, 1, nil, "expired-task")
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldFind := findProcessesInWorktree
+		oldTerminate := terminateExpiredWorktreeProcesses
+		t.Cleanup(func() {
+			findProcessesInWorktree = oldFind
+			terminateExpiredWorktreeProcesses = oldTerminate
+		})
+		terminateCalls := 0
+		findProcessesInWorktree = func(target string) ([]process.ProcessInfo, error) {
+			if target != filepath.Dir(lease.Path) {
+				return nil, nil
+			}
+			// Remain present until the second termination round finishes.
+			if terminateCalls < 2 {
+				return []process.ProcessInfo{{PID: 999999, Name: "spring-worker"}}, nil
+			}
+			return nil, nil
+		}
+		terminateExpiredWorktreeProcesses = func(target string, _ time.Duration) ([]process.ProcessInfo, error) {
+			if target == filepath.Dir(lease.Path) {
+				terminateCalls++
+			}
+			return nil, nil
+		}
+
+		result, err := DestroyWorktree(poolDir, lease.Path, DestroyOptions{
+			IncludeLeased:          true,
+			IncludeUnlanded:        true,
+			IncludeInUse:           true,
+			ExpectedLeaseID:        &lease.LeaseID,
+			ExpireAfter:            time.Nanosecond,
+			TerminateAgentSessions: true,
+		})
+		if err != nil || len(result.Destroyed) != 1 || len(result.Skipped) != 0 {
+			t.Fatalf("expected destroy to succeed after retry, got result=%#v err=%v", result, err)
+		}
+		if terminateCalls != 2 {
+			t.Fatalf("expected 2 termination rounds, got %d", terminateCalls)
+		}
+	})
+
+	t.Run("persistent survivor refuses without attempting removal", func(t *testing.T) {
+		repo, poolDir := setupRepo(t)
+		lease, err := AcquireLeaseInfo(repo, poolDir, 1, nil, "expired-task")
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldFind := findProcessesInWorktree
+		oldTerminate := terminateExpiredWorktreeProcesses
+		t.Cleanup(func() {
+			findProcessesInWorktree = oldFind
+			terminateExpiredWorktreeProcesses = oldTerminate
+		})
+		terminateCalls := 0
+		findProcessesInWorktree = func(target string) ([]process.ProcessInfo, error) {
+			if target == filepath.Dir(lease.Path) {
+				return []process.ProcessInfo{{PID: 999999, Name: "stubborn-worker"}}, nil
+			}
+			return nil, nil
+		}
+		terminateExpiredWorktreeProcesses = func(target string, _ time.Duration) ([]process.ProcessInfo, error) {
+			if target == filepath.Dir(lease.Path) {
+				terminateCalls++
+			}
+			return nil, nil
+		}
+
+		result, err := DestroyWorktree(poolDir, lease.Path, DestroyOptions{
+			IncludeLeased:          true,
+			IncludeUnlanded:        true,
+			IncludeInUse:           true,
+			ExpectedLeaseID:        &lease.LeaseID,
+			ExpireAfter:            time.Nanosecond,
+			TerminateAgentSessions: true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(result.Destroyed) != 0 || len(result.Skipped) != 1 {
+			t.Fatalf("expected 1 skip, got %#v", result)
+		}
+		if result.Skipped[0].RemovalAttempted {
+			t.Fatalf("pre-removal survivor skip must keep RemovalAttempted=false: %#v", result.Skipped[0])
+		}
+		if terminateCalls != destroyTerminationRetries+1 {
+			t.Fatalf("expected %d termination attempts, got %d", destroyTerminationRetries+1, terminateCalls)
+		}
+	})
+
+	t.Run("removal failure marks RemovalAttempted true", func(t *testing.T) {
+		repo, poolDir := setupRepo(t)
+		lease, err := AcquireLeaseInfo(repo, poolDir, 1, nil, "expired-task")
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldRemove := removeManagedWorktreeFunc
+		t.Cleanup(func() { removeManagedWorktreeFunc = oldRemove })
+		removeManagedWorktreeFunc = func(string, WorktreeEntry) error {
+			return os.ErrPermission
+		}
+
+		result, err := DestroyWorktree(poolDir, lease.Path, DestroyOptions{
+			IncludeLeased:   true,
+			IncludeUnlanded: true,
+			ExpectedLeaseID: &lease.LeaseID,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(result.Destroyed) != 0 || len(result.Skipped) != 1 {
+			t.Fatalf("expected 1 skip, got %#v", result)
+		}
+		if !result.Skipped[0].RemovalAttempted {
+			t.Fatalf("failed removal must set RemovalAttempted=true: %#v", result.Skipped[0])
+		}
+	})
 }

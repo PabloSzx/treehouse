@@ -26,6 +26,14 @@ const (
 	// retry later, while --force would destroy exactly what the caller asked
 	// treehouse to protect.
 	ExitNotClean = 4
+
+	// ExitDestroyRefused reports that a single-target `treehouse destroy`
+	// refused before invoking VCS or filesystem removal (for example missing
+	// opt-in flags, lease/age mismatch, damaged marker, or lingering processes
+	// after termination). Unlike ExitFailure (1), which can follow partial
+	// deletion, ExitDestroyRefused guarantees treehouse never started deleting
+	// the checkout files.
+	ExitDestroyRefused = 5
 )
 
 // exitCodeError pairs an error with the exit status the process should carry.
