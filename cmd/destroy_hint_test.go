@@ -106,4 +106,17 @@ func TestDestroySingleExitFramesOtherFlavorAsMigration(t *testing.T) {
 	if !strings.Contains(err.Error(), string(pool.DestroyInUse)) {
 		t.Fatalf("the protective error must name the in-use class, got %v", err)
 	}
+	if code := ExitCode(err); code != ExitDestroyRefused {
+		t.Fatalf("pre-removal skip must exit with ExitDestroyRefused (%d), got %d", ExitDestroyRefused, code)
+	}
+
+	removalFailed := pool.DestroyResult{
+		Skipped: []pool.DestroySkip{{
+			Target:           pool.DestroyTarget{Name: "1", Detail: "VCS refused to remove worktree"},
+			RemovalAttempted: true,
+		}},
+	}
+	if code := ExitCode(destroySingleExit(removalFailed, pool.DestroyOptions{})); code != ExitFailure {
+		t.Fatalf("mid-removal failure must exit with ExitFailure (%d), got %d", ExitFailure, code)
+	}
 }

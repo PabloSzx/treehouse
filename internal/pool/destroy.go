@@ -53,8 +53,15 @@ const (
 // processes to exit after SIGTERM before escalating, matching `get`/`return`.
 const destroyGracePeriod = 2 * time.Second
 
+// destroyTerminationRetries bounds additional termination rounds when a
+// lingering process (for example a test server that forks or spawns a child
+// while exiting) is still observed right after the first termination pass.
+const destroyTerminationRetries = 2
+
 var findProcessesInWorktree = process.FindProcessesInWorktree
 var terminateWorktreeProcesses = process.TerminateWorktreeProcesses
+var terminateExpiredWorktreeProcesses = process.TerminateExpiredWorktreeProcesses
+var removeManagedWorktreeFunc = removeManagedWorktree
 
 // dropAgentSessions spares agent-harness sessions from destroy's survivor
 // verification, matching TerminateWorktreeProcesses, which never signals them.
@@ -114,6 +121,11 @@ type DestroySkip struct {
 	// worktree can NEVER be removed by --all; it can only be removed by naming its
 	// exact path with --include-leased.
 	LeasedBulk bool
+	// RemovalAttempted is true when destroy got past every refusal/precondition
+	// check and invoked VCS or filesystem removal for this target. A skip with
+	// RemovalAttempted false guarantees treehouse never started deleting the
+	// worktree (though pre-destroy hooks or process termination may have run).
+	RemovalAttempted bool
 }
 
 // DestroyResult reports what a plan would remove (dry run) or did remove.
@@ -600,29 +612,36 @@ func executeDestroy(poolDir string, removable []DestroyTarget, resolveContext pr
 			if current.hasClass(DestroyInUse) {
 				terminate := terminateWorktreeProcesses
 				if opts.TerminateAgentSessions {
-					terminate = process.TerminateExpiredWorktreeProcesses
+					terminate = terminateExpiredWorktreeProcesses
 				}
-				if _, err := terminate(current.removalRoot, destroyGracePeriod); err != nil {
-					restoreOriginalOwnerReservation(&state.Worktrees[idx], reservation)
-					current.Detail = "could not terminate worktree processes: " + err.Error()
-					skips = append(skips, DestroySkip{Target: current})
-					continue
-				}
-				survivors, err := findProcessesInWorktree(current.removalRoot)
-				if err != nil {
-					restoreOriginalOwnerReservation(&state.Worktrees[idx], reservation)
-					current.Detail = "could not verify worktree processes stopped: " + err.Error()
-					skips = append(skips, DestroySkip{Target: current})
-					continue
-				}
-				if !opts.TerminateAgentSessions {
-					survivors, err = dropAgentSessions(survivors)
-					if err != nil {
-						restoreOriginalOwnerReservation(&state.Worktrees[idx], reservation)
-						current.Detail = "could not verify worktree processes stopped: " + err.Error()
-						skips = append(skips, DestroySkip{Target: current})
-						continue
+				var survivors []process.ProcessInfo
+				var procErr error
+				for attempt := 0; attempt <= destroyTerminationRetries; attempt++ {
+					if _, err := terminate(current.removalRoot, destroyGracePeriod); err != nil {
+						procErr = fmt.Errorf("could not terminate worktree processes: %w", err)
+						break
 					}
+					survivors, procErr = findProcessesInWorktree(current.removalRoot)
+					if procErr != nil {
+						procErr = fmt.Errorf("could not verify worktree processes stopped: %w", procErr)
+						break
+					}
+					if !opts.TerminateAgentSessions {
+						survivors, procErr = dropAgentSessions(survivors)
+						if procErr != nil {
+							procErr = fmt.Errorf("could not verify worktree processes stopped: %w", procErr)
+							break
+						}
+					}
+					if len(survivors) == 0 {
+						break
+					}
+				}
+				if procErr != nil {
+					restoreOriginalOwnerReservation(&state.Worktrees[idx], reservation)
+					current.Detail = procErr.Error()
+					skips = append(skips, DestroySkip{Target: current})
+					continue
 				}
 				if len(survivors) > 0 {
 					restoreOriginalOwnerReservation(&state.Worktrees[idx], reservation)
@@ -633,10 +652,10 @@ func executeDestroy(poolDir string, removable []DestroyTarget, resolveContext pr
 				}
 			}
 
-			if err := removeManagedWorktree(poolDir, currentEntry); err != nil {
+			if err := removeManagedWorktreeFunc(poolDir, currentEntry); err != nil {
 				restoreOriginalOwnerReservation(&state.Worktrees[idx], reservation)
 				current.Detail = err.Error()
-				skips = append(skips, DestroySkip{Target: current})
+				skips = append(skips, DestroySkip{Target: current, RemovalAttempted: true})
 				continue
 			}
 			removed[path] = struct{}{}

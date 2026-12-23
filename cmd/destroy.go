@@ -231,7 +231,9 @@ func resolveDestroyPoolFromTarget(targetPath string) (string, error) {
 }
 
 // destroySingleExit makes a single named destruction fail loudly when the
-// requested worktree was not removed, so scripts notice that a flag was missing.
+// requested worktree was not removed, so scripts notice that a flag was missing
+// or a safety check refused deletion. Refusals before removal begins carry
+// ExitDestroyRefused so callers can distinguish them from mid-removal failures.
 func destroySingleExit(result pool.DestroyResult, opts pool.DestroyOptions) error {
 	if opts.DryRun || len(result.Destroyed) > 0 {
 		return nil
@@ -244,18 +246,25 @@ func destroySingleExit(result pool.DestroyResult, opts pool.DestroyOptions) erro
 		if len(flags) == 0 && skip.NeededFlag != "" {
 			flags = []string{skip.NeededFlag}
 		}
+		var err error
 		if len(flags) > 0 {
 			if unverifiedOtherFlavor(skip.Target) {
-				return fmt.Errorf("did not destroy %s (unverified %s-flavored worktree); re-run with %s to destroy it and migrate the pool",
+				err = fmt.Errorf("did not destroy %s (unverified %s-flavored worktree); re-run with %s to destroy it and migrate the pool",
 					skip.Target.Name, skip.Target.Flavor, strings.Join(flags, " "))
+			} else {
+				err = fmt.Errorf("did not destroy %s (%s); re-run with %s",
+					skip.Target.Name, skip.Target.Class, strings.Join(flags, " "))
 			}
-			return fmt.Errorf("did not destroy %s (%s); re-run with %s",
-				skip.Target.Name, skip.Target.Class, strings.Join(flags, " "))
+		} else {
+			err = fmt.Errorf("did not destroy %s: %s", skip.Target.Name, skip.Target.Detail)
 		}
-		return fmt.Errorf("did not destroy %s: %s", skip.Target.Name, skip.Target.Detail)
+		if !skip.RemovalAttempted {
+			return withExitCode(ExitDestroyRefused, err)
+		}
+		return err
 	}
 	if opts.ExpectedLeaseID != nil {
-		return errors.New("conditional destroy did not remove the expected lease")
+		return withExitCode(ExitDestroyRefused, errors.New("conditional destroy did not remove the expected lease"))
 	}
 	return nil
 }

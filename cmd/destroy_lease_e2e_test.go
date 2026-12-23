@@ -9,15 +9,18 @@ import (
 func TestDestroyLeasedSinglePathCondition(t *testing.T) {
 	repo, home := setupTestRepo(t)
 	lease := acquireLeaseJSON(t, repo, home, "expired-task")
-	for _, flags := range [][]string{
-		{"--if-lease-id", strings.Repeat("0", 32)},
-		{"--if-lease-id", ""},
-		{"--all", "--if-lease-id", lease.LeaseID},
+	for _, tc := range []struct {
+		flags    []string
+		wantCode int
+	}{
+		{flags: []string{"--if-lease-id", strings.Repeat("0", 32)}, wantCode: ExitDestroyRefused},
+		{flags: []string{"--if-lease-id", ""}, wantCode: ExitFailure},
+		{flags: []string{"--all", "--if-lease-id", lease.LeaseID}, wantCode: ExitFailure},
 	} {
-		args := append([]string{"destroy", lease.Path, "--include-leased", "--yes"}, flags...)
+		args := append([]string{"destroy", lease.Path, "--include-leased", "--yes"}, tc.flags...)
 		_, stderr, code := runTreehouse(t, repo, home, nil, args...)
-		if code == 0 {
-			t.Fatalf("invalid lease condition accepted: %v (%s)", flags, stderr)
+		if code != tc.wantCode {
+			t.Fatalf("invalid lease condition %v: got exit %d, want %d (%s)", tc.flags, code, tc.wantCode, stderr)
 		}
 		if _, err := os.Stat(lease.Path); err != nil {
 			t.Fatalf("refused command removed the checkout: %v", err)

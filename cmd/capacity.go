@@ -18,6 +18,7 @@ type capacityJSON struct {
 	Leased      int    `json:"leased"`
 	Unleased    int    `json:"unleased"`
 	Unallocated int    `json:"unallocated"`
+	Quarantined int    `json:"quarantined"`
 }
 
 func init() {
@@ -47,6 +48,9 @@ func init() {
 			for _, entry := range state.Worktrees {
 				if entry.Leased {
 					result.Leased++
+					if pool.IsQuarantinedLeaseHolder(entry.LeaseHolder) || entry.RecoveryError != "" {
+						result.Quarantined++
+					}
 				} else {
 					result.Unleased++
 				}
@@ -55,7 +59,11 @@ func init() {
 			if jsonOutput {
 				return json.NewEncoder(os.Stdout).Encode(result)
 			}
-			_, err = fmt.Fprintf(os.Stdout, "%d/%d leased; %d unleased checkouts; %d unallocated slots\n", result.Leased, result.MaxTrees, result.Unleased, result.Unallocated)
+			if result.Quarantined > 0 {
+				_, err = fmt.Fprintf(os.Stdout, "%d/%d leased (%d quarantined); %d unleased checkouts; %d unallocated slots\n", result.Leased, result.MaxTrees, result.Quarantined, result.Unleased, result.Unallocated)
+			} else {
+				_, err = fmt.Fprintf(os.Stdout, "%d/%d leased; %d unleased checkouts; %d unallocated slots\n", result.Leased, result.MaxTrees, result.Unleased, result.Unallocated)
+			}
 			return err
 		},
 	}
