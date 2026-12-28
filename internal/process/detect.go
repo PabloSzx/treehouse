@@ -2,7 +2,9 @@ package process
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/shirou/gopsutil/v4/process"
@@ -47,7 +49,8 @@ func FindProcessesInWorktree(worktreePath string) ([]ProcessInfo, error) {
 }
 
 // FindProcessesInWorktrees reads each process cwd once for the entire listing.
-// Matching still resolves symlinks on both sides and includes nested roots.
+// Matching resolves symlinks on worktree roots, resolves process cwds off Linux
+// (where /proc/<pid>/cwd is already kernel-resolved), and includes nested roots.
 func FindProcessesInWorktrees(worktreePaths []string) (map[string][]ProcessInfo, error) {
 	result := make(map[string][]ProcessInfo, len(worktreePaths))
 	if len(worktreePaths) == 0 {
@@ -65,6 +68,12 @@ func FindProcessesInWorktrees(worktreePaths []string) (map[string][]ProcessInfo,
 	if err != nil {
 		return nil, err
 	}
+
+	// On Linux, gopsutil reads /proc/<pid>/cwd, which the kernel already
+	// resolves. Skipping EvalSymlinks avoids statting unrelated filesystems
+	// (such as hung network mounts) during a process scan.
+	resolveCwd := runtime.GOOS != "linux"
+
 	for _, p := range procs {
 		cwd, err := p.Cwd()
 		if err != nil || cwd == "" {
@@ -74,7 +83,9 @@ func FindProcessesInWorktrees(worktreePaths []string) (map[string][]ProcessInfo,
 		if err != nil {
 			continue
 		}
-		absCwd = resolvePath(absCwd)
+		if resolveCwd {
+			absCwd = resolvePath(absCwd)
+		}
 		var info *ProcessInfo
 		for worktreePath, root := range roots {
 			if !resolvedCwdWithinWorktree(root, absCwd) {
@@ -91,12 +102,11 @@ func FindProcessesInWorktrees(worktreePaths []string) (map[string][]ProcessInfo,
 }
 
 // WorktreeContainsCwd reports whether a working directory is the worktree root
-// or a descendant of it, applying the same absolute-path and symlink
-// resolution to both sides that the process scan applies to every process cwd.
-// It is the one definition of that containment test: a caller comparing its own
-// cwd against a stored worktree path has to resolve symlinks for the same
-// reason the scan does, or a pool reached through a symlinked root never
-// matches.
+// or a descendant of it, resolving absolute paths and symlinks on both sides.
+// A caller comparing its own cwd against a stored worktree path still has to
+// resolve symlinks on both sides (unlike the Linux process scan, which reads
+// kernel-resolved /proc/<pid>/cwd), or a pool reached through a symlinked root
+// never matches.
 func WorktreeContainsCwd(worktreePath, cwd string) bool {
 	absWorktree, err := filepath.Abs(worktreePath)
 	if err != nil {
@@ -113,6 +123,12 @@ func WorktreeContainsCwd(worktreePath, cwd string) bool {
 // caller's own directory, wrongly matching every such process whenever the
 // caller runs from inside the worktree.
 func cwdWithinWorktree(absWorktree, cwd string) bool {
+	return matchWorktreeCwd(absWorktree, cwd, true)
+}
+
+// matchWorktreeCwd compares cwd against an already-resolved worktree root,
+// resolving symlinks in cwd only when resolveCwd is true.
+func matchWorktreeCwd(absWorktree, cwd string, resolveCwd bool) bool {
 	if cwd == "" {
 		return false
 	}
@@ -120,7 +136,10 @@ func cwdWithinWorktree(absWorktree, cwd string) bool {
 	if err != nil {
 		return false
 	}
-	return resolvedCwdWithinWorktree(absWorktree, resolvePath(absCwd))
+	if resolveCwd {
+		absCwd = resolvePath(absCwd)
+	}
+	return resolvedCwdWithinWorktree(absWorktree, absCwd)
 }
 
 func resolvedCwdWithinWorktree(absWorktree, absCwd string) bool {
@@ -128,15 +147,39 @@ func resolvedCwdWithinWorktree(absWorktree, absCwd string) bool {
 	if err != nil {
 		return false
 	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+	if rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return true
+	}
+
+	// A case-insensitive filesystem can report the physical spelling of a
+	// process cwd even when the configured pool root uses another case.
+	// Only stat a plausible alias: on case-sensitive volumes it may instead
+	// be a different worktree whose processes we must never terminate.
+	for dir := absCwd; ; {
+		if strings.EqualFold(dir, absWorktree) {
+			root, err := os.Stat(absWorktree)
+			if err != nil {
+				return false
+			}
+			candidate, err := os.Stat(dir)
+			return err == nil && os.SameFile(root, candidate)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false
+		}
+		dir = parent
+	}
 }
+
+var evalSymlinks = filepath.EvalSymlinks
 
 // resolvePath returns the symlink-resolved path, or the input if resolution
 // fails (e.g. path doesn't exist). This lets us match process cwds (which
 // gopsutil returns canonicalized, e.g. /private/var/... on macOS) against
 // caller-supplied worktree paths that may still contain symlinks.
 func resolvePath(p string) string {
-	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+	if resolved, err := evalSymlinks(p); err == nil {
 		return resolved
 	}
 	return p
